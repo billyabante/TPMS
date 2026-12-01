@@ -1,12 +1,11 @@
 #include <Arduino.h>
-#include <WiFi.h>
-#include <ArduinoOTA.h>
 #include <NimBLEDevice.h>
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <Preferences.h>
 #include <vector>
+#include <cmath>
 
 // ==========================================
 // CONFIGURATION & PINS
@@ -23,20 +22,17 @@
 #define FRONT_MAC             "b9:41:fa:00:46:64"
 #define REAR_MAC              "b9:41:fa:00:48:81"
 
-// Wi-Fi & OTA credentials
-#define WIFI_SSID             "Motoguard"
-#define WIFI_PASS             "abcd1234"
-#define OTA_HOSTNAME          "Motoguard"
-#define OTA_PASSWORD          "abcd1234"
-#define WIFI_RETRY_MS         15000UL
-
 // Pressure & temperature calibration
 #define PSI_SCALE             0.145695f
 #define PSI_OFFSET            -13.894f
 #define TEMP_OFFSET_C         50.0f
 
-// Battery byte (bytes[2]) scaling (e.g., 0.1f for 0.1V steps, 0.01f for 0.01V steps)
+// Raw BE16 at or below this count is treated as unplugged / off-valve
+#define UNPLUGGED_RAW_MAX     105
+
+// Battery byte (bytes[2]) scaling & offset
 #define BATTERY_SCALE         0.1f
+#define VOLTAGE_OFFSET_V      -15.0f
 
 // Default & NVS-persisted safe PSI thresholds
 #define DEFAULT_PSI_MIN       24.0f
@@ -52,6 +48,8 @@
 #define BUZZ_OFF_MS           350
 #define RAPID_BUZZ_ON_MS      80
 #define RAPID_BUZZ_OFF_MS     120
+#define UNPLUG_BUZZ_ON_MS     120
+#define UNPLUG_BUZZ_OFF_MS    1800
 
 // Scanner silence watchdog & 0x06 maintain rate limit (ms)
 #define SCAN_SILENCE_MS       20000UL
@@ -82,8 +80,6 @@ float psiMaxSafe = DEFAULT_PSI_MAX;
 
 bool displayNeedsUpdate = true;
 unsigned long lastAnyPacketMs = 0;
-unsigned long lastWifiAttemptMs = 0;
-bool otaStarted = false;
 
 bool buzzerState = false;
 unsigned long lastBuzzToggle = 0;
@@ -134,89 +130,6 @@ bool saveThresholds(float newMin, float newMax) {
 }
 
 // ==========================================
-// WI-FI & ARDUINO OTA SETUP
-// ==========================================
-void setupOTA() {
-  if (otaStarted) return;
-
-  ArduinoOTA.setHostname(OTA_HOSTNAME);
-  if (strlen(OTA_PASSWORD) > 0) {
-    ArduinoOTA.setPassword(OTA_PASSWORD);
-  }
-
-  ArduinoOTA.onStart([]() {
-    digitalWrite(BUZZER_PIN, LOW);
-    buzzerState = false;
-
-    String type = (ArduinoOTA.getCommand() == U_FLASH) ? "sketch" : "filesystem";
-    Serial.println("[OTA] Start updating " + type);
-
-    display.clearDisplay();
-    display.setTextSize(1);
-    display.setTextColor(SSD1306_WHITE);
-    display.setCursor(0, 18);
-    display.println(F(" OTA UPDATING..."));
-    display.println(F(" Do not power off"));
-    display.display();
-  });
-
-  ArduinoOTA.onEnd([]() {
-    Serial.println("\n[OTA] Complete! Rebooting...");
-  });
-
-  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-    unsigned int pct = (progress * 100U) / total;
-    display.fillRect(0, 42, 128, 12, SSD1306_BLACK);
-    display.setCursor(0, 42);
-    display.print(F(" Progress: "));
-    display.print(pct);
-    display.println(F("%"));
-    display.display();
-  });
-
-  ArduinoOTA.onError([](ota_error_t error) {
-    Serial.printf("[OTA] Error[%u]: ", error);
-    if (error == OTA_AUTH_ERROR) Serial.println("Auth Failed");
-    else if (error == OTA_BEGIN_ERROR) Serial.println("Begin Failed");
-    else if (error == OTA_CONNECT_ERROR) Serial.println("Connect Failed");
-    else if (error == OTA_RECEIVE_ERROR) Serial.println("Receive Failed");
-    else if (error == OTA_END_ERROR) Serial.println("End Failed");
-    displayNeedsUpdate = true;
-  });
-
-  ArduinoOTA.begin();
-  otaStarted = true;
-  Serial.print("[OTA] Ready at IP: ");
-  Serial.println(WiFi.localIP());
-}
-
-void startWiFiConnection() {
-  lastWifiAttemptMs = millis();
-  if (strlen(WIFI_SSID) == 0) {
-    Serial.println("[WIFI] Set WIFI_SSID and WIFI_PASS to enable wireless OTA");
-    return;
-  }
-
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(OTA_HOSTNAME);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.print("[WIFI] Connecting to ");
-  Serial.println(WIFI_SSID);
-}
-
-void updateWiFiAndOTA() {
-  unsigned long now = millis();
-  if (WiFi.status() == WL_CONNECTED) {
-    if (!otaStarted) {
-      setupOTA();
-    }
-    ArduinoOTA.handle();
-  } else if (now - lastWifiAttemptMs >= WIFI_RETRY_MS) {
-    startWiFiConnection();
-  }
-}
-
-// ==========================================
 // ALERT & BUZZER LOGIC
 // ==========================================
 bool isTireOutOfRange(const TireData& tire) {
@@ -224,8 +137,16 @@ bool isTireOutOfRange(const TireData& tire) {
   return (tire.pressurePsi < psiMinSafe) || (tire.pressurePsi > psiMaxSafe);
 }
 
-bool hasTireAlert(const TireData& tire) {
+bool isTireUnplugged(const TireData& tire) {
+  return tire.hasConnectedOnce && !tire.active;
+}
+
+bool hasUrgentTireAlert(const TireData& tire) {
   return isTireOutOfRange(tire) || tire.rapidDropAlert || tire.rapidRiseAlert;
+}
+
+bool hasAnyBuzzerCondition(const TireData& tire) {
+  return hasUrgentTireAlert(tire) || isTireUnplugged(tire);
 }
 
 const char* tireAlertLabel(const TireData& tire) {
@@ -238,10 +159,11 @@ const char* tireAlertLabel(const TireData& tire) {
 }
 
 void updateBuzzer() {
-  bool anyAlert = hasTireAlert(frontTire) || hasTireAlert(rearTire);
+  bool urgentAlert = hasUrgentTireAlert(frontTire) || hasUrgentTireAlert(rearTire);
+  bool unplugAlert = isTireUnplugged(frontTire) || isTireUnplugged(rearTire);
   unsigned long now = millis();
 
-  if (!anyAlert) {
+  if (!urgentAlert && !unplugAlert) {
     if (buzzerState) {
       buzzerState = false;
       digitalWrite(BUZZER_PIN, LOW);
@@ -252,8 +174,21 @@ void updateBuzzer() {
 
   bool rapidActive = frontTire.rapidDropAlert || frontTire.rapidRiseAlert ||
                      rearTire.rapidDropAlert  || rearTire.rapidRiseAlert;
-  unsigned long onMs  = rapidActive ? RAPID_BUZZ_ON_MS  : BUZZ_ON_MS;
-  unsigned long offMs = rapidActive ? RAPID_BUZZ_OFF_MS : BUZZ_OFF_MS;
+
+  unsigned long onMs;
+  unsigned long offMs;
+
+  if (rapidActive) {
+    onMs  = RAPID_BUZZ_ON_MS;
+    offMs = RAPID_BUZZ_OFF_MS;
+  } else if (urgentAlert) {
+    onMs  = BUZZ_ON_MS;
+    offMs = BUZZ_OFF_MS;
+  } else {
+    onMs  = UNPLUG_BUZZ_ON_MS;
+    offMs = UNPLUG_BUZZ_OFF_MS;
+  }
+
   unsigned long interval = buzzerState ? onMs : offMs;
 
   if (now - lastBuzzToggle >= interval) {
@@ -261,7 +196,11 @@ void updateBuzzer() {
     buzzerState = !buzzerState;
     digitalWrite(BUZZER_PIN, buzzerState ? HIGH : LOW);
     Serial.print("[BUZZER] ");
-    Serial.println(buzzerState ? "BEEP ON" : "BEEP OFF");
+    if (buzzerState) {
+      Serial.println(urgentAlert ? "BEEP ON" : "SLOW UNPLUG BEEP ON");
+    } else {
+      Serial.println("BEEP OFF");
+    }
   }
 }
 
@@ -276,6 +215,28 @@ bool isSamePayload(const std::vector<uint8_t>& a, const uint8_t* data, size_t le
   return true;
 }
 
+void markTireUnplugged(TireData* tire, const String& position, uint16_t rawBE16,
+                       unsigned long now, bool logAndRedraw) {
+  bool wasActive = tire->active || !tire->hasConnectedOnce ||
+                   tire->rapidDropAlert || tire->rapidRiseAlert;
+
+  tire->active = false;
+  tire->pressurePsi = 0.0f;
+  tire->rapidDropAlert = false;
+  tire->rapidRiseAlert = false;
+  tire->hasConnectedOnce = true;
+  tire->lastUpdate = now;
+
+  if (logAndRedraw || wasActive) {
+    displayNeedsUpdate = true;
+    Serial.print("[TPMS DECODED] ");
+    Serial.print(position);
+    Serial.print(" | Unplugged (0.0 PSI, BE16=");
+    Serial.print(rawBE16);
+    Serial.println(")");
+  }
+}
+
 void decodeTelemetryPacket(TireData* tire, const String& position, uint8_t stateCode,
                            const uint8_t* bytes, unsigned long now, bool logAndRedraw) {
   uint8_t b2 = bytes[2];
@@ -285,15 +246,17 @@ void decodeTelemetryPacket(TireData* tire, const String& position, uint8_t state
   uint8_t b6 = bytes[6];
 
   uint16_t rawBE16 = ((uint16_t)b4 << 8) | b5;
+
+  if (rawBE16 <= UNPLUGGED_RAW_MAX) {
+    markTireUnplugged(tire, position, rawBE16, now, logAndRedraw);
+    return;
+  }
+
   float pressurePsi = ((float)rawBE16 * PSI_SCALE) + PSI_OFFSET;
   if (pressurePsi < 0.0f) pressurePsi = 0.0f;
 
-  if (stateCode == 0x06 && rawBE16 == 0 && tire->hasConnectedOnce && tire->active) {
-    pressurePsi = tire->pressurePsi;
-  }
-
   float tempC = (float)b3 - TEMP_OFFSET_C;
-  float voltageV = (float)b2 * BATTERY_SCALE;
+  float voltageV = (b2 > 0) ? (((float)b2 * BATTERY_SCALE) + VOLTAGE_OFFSET_V) : tire->voltage;
 
   if (tire->hasConnectedOnce && tire->active && tire->prevReadingMs > 0) {
     unsigned long dt = now - tire->prevReadingMs;
@@ -323,9 +286,9 @@ void decodeTelemetryPacket(TireData* tire, const String& position, uint8_t state
 
   bool valueChanged = (!tire->hasConnectedOnce) ||
                       (!tire->active) ||
-                      (fabs(pressurePsi - tire->pressurePsi) >= 0.05f) ||
+                      (fabsf(pressurePsi - tire->pressurePsi) >= 0.05f) ||
                       ((int)tempC != (int)tire->temp) ||
-                      (fabs(voltageV - tire->voltage) >= 0.01f);
+                      (fabsf(voltageV - tire->voltage) >= 0.01f);
 
   tire->pressurePsi = pressurePsi;
   tire->prevPressurePsi = pressurePsi;
@@ -407,24 +370,14 @@ class TPMSCallbacks : public NimBLEScanCallbacks {
       }
 
       if (statusFlag == 0x04) {
-        tire->active = false;
-        tire->pressurePsi = 0.0f;
-        tire->rapidDropAlert = false;
-        tire->rapidRiseAlert = false;
-        tire->hasConnectedOnce = true;
-        tire->lastUpdate = now;
-        displayNeedsUpdate = true;
-
-        Serial.print("[TPMS DECODED] ");
-        Serial.print(position);
-        Serial.println(" | State: 0x4 | Unplugged (0.0 PSI)");
+        uint16_t rawBE16 = ((uint16_t)bytes[4] << 8) | bytes[5];
+        markTireUnplugged(tire, position, rawBE16, now, true);
       }
       else if (statusFlag == 0x05 || statusFlag == 0x06) {
         bool shouldLogAndRedraw = payloadChanged || (statusFlag == 0x05) || maintainDue;
         decodeTelemetryPacket(tire, position, statusFlag, bytes, now, shouldLogAndRedraw);
       }
     } else if (statusFlag == 0x06) {
-      // Refresh timestamp on repeated 0x06 frames without redrawing OLED or spamming Serial
       tire->lastUpdate = now;
     }
   }
@@ -452,13 +405,6 @@ void handleSerialCommands() {
         rearTire.rapidRiseAlert = false;
         displayNeedsUpdate = true;
         Serial.println("[ALERT] Cleared rapid pressure change flags");
-      } else if (serialInputLine.equalsIgnoreCase("IP")) {
-        if (WiFi.status() == WL_CONNECTED) {
-          Serial.print("[WIFI] Connected | IP: ");
-          Serial.println(WiFi.localIP());
-        } else {
-          Serial.println("[WIFI] Not connected");
-        }
       }
       serialInputLine = "";
     } else if (c != '\r') {
@@ -487,10 +433,8 @@ void setup() {
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(0, 20);
   display.println(F(" TPMS MONITOR "));
-  display.println(F(" Init WiFi + BLE..."));
+  display.println(F(" Initializing BLE..."));
   display.display();
-
-  startWiFiConnection();
 
   NimBLEDevice::init("");
   NimBLEScan* pBLEScan = NimBLEDevice::getScan();
@@ -558,7 +502,6 @@ void updateDisplay() {
 
 void loop() {
   handleSerialCommands();
-  updateWiFiAndOTA();
   updateBuzzer();
 
   if (displayNeedsUpdate) {
